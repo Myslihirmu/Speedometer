@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=600, height=600, initial-scale=1.0, user-scalable=no">
+  <meta name="description" content="A GPS speedometer for Meta Ray-Ban Display glasses.">
+  <meta name="mrbd-web-app-capable" content="yes">
+  <title>Speed — MRBD</title>
+  <style>
+    html, body {
+      margin: 0; padding: 0;
+      width: 600px; height: 600px;
+      overflow: hidden;
+      background: #000;                 /* black => transparent on the glasses */
+      font-family: system-ui, -apple-system, sans-serif;
+      color: #00ffa3;
+    }
+    body { display: flex; align-items: center; justify-content: center; }
+    #wrap { width: 600px; height: 600px; position: relative; }
+
+    /* Big glanceable readout, centered. Bright color = visible on additive display. */
+    #speed {
+      position: absolute; top: 50%; left: 50%;
+      transform: translate(-50%, -55%);
+      font-size: 200px; font-weight: 700; line-height: 1;
+      color: #00ffa3; letter-spacing: -4px;
+      font-variant-numeric: tabular-nums;  /* digits don't jiggle as they change */
+    }
+    #unit {
+      position: absolute; top: 50%; left: 50%;
+      transform: translate(-50%, 120px);
+      font-size: 40px; color: #00d4ff;
+    }
+    #max {
+      position: absolute; top: 18px; right: 22px;
+      font-size: 26px; color: #00d4ff; text-align: right;
+    }
+    #status {
+      position: absolute; bottom: 20px; left: 0; right: 0;
+      text-align: center; font-size: 22px; color: #7fe9ff;
+    }
+    /* Start / error screens reuse this centered block */
+    #message {
+      position: absolute; top: 50%; left: 50%;
+      transform: translate(-50%, -50%);
+      text-align: center; width: 540px;
+    }
+    #message .title { font-size: 50px; font-weight: 700; color: #00ffa3; margin-bottom: 18px; }
+    #message .sub   { font-size: 28px; color: #00d4ff; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div id="wrap">
+    <!-- Start / permission / error screen -->
+    <div id="message">
+      <div class="title">SPEED</div>
+      <div class="sub">Press Enter to start</div>
+    </div>
+
+    <!-- Live readout (hidden until tracking) -->
+    <div id="readout" class="hidden">
+      <div id="max">max 0</div>
+      <div id="speed">0</div>
+      <div id="unit">km/h</div>
+      <div id="status">acquiring GPS…</div>
+    </div>
+  </div>
+
+  <script>
+  (function () {
+    "use strict";
+
+    const MS_TO_KMH = 3.6;        // 1 m/s = 3.6 km/h
+    const EMA_ALPHA = 0.35;       // smoothing weight; higher = snappier, noisier
+    const MAX_PLAUSIBLE_MS = 90;  // ~324 km/h; reject GPS glitches above this
+
+    const msgEl    = document.getElementById("message");
+    const readout  = document.getElementById("readout");
+    const speedEl  = document.getElementById("speed");
+    const maxEl    = document.getElementById("max");
+    const statusEl = document.getElementById("status");
+
+    let watchId = null;
+    let emaMs = null;             // smoothed speed in m/s
+    let maxKmh = parseFloat(sessionStorage.getItem("maxKmh") || "0") || 0;
+    let prev = null;              // last fix: {lat, lon, t} for the fallback calc
+
+    maxEl.textContent = "max " + Math.round(maxKmh);
+
+    function showMessage(title, sub) {
+      msgEl.querySelector(".title").textContent = title;
+      msgEl.querySelector(".sub").textContent = sub;
+      msgEl.classList.remove("hidden");
+      readout.classList.add("hidden");
+    }
+    function showReadout() {
+      msgEl.classList.add("hidden");
+      readout.classList.remove("hidden");
+    }
+
+    // Haversine distance in metres — the fallback when the device doesn't give
+    // us coords.speed directly. Same math your NEO-6M sketch did under the hood.
+    function distanceM(aLat, aLon, bLat, bLon) {
+      const R = 6371000;
+      const dLat = (bLat - aLat) * Math.PI / 180;
+      const dLon = (bLon - aLon) * Math.PI / 180;
+      const la1 = aLat * Math.PI / 180;
+      const la2 = bLat * Math.PI / 180;
+      const h = Math.sin(dLat / 2) ** 2 +
+                Math.cos(la1) * Math.cos(la2) * Math.sin(dLon / 2) ** 2;
+      return 2 * R * Math.asin(Math.sqrt(h));
+    }
+
+    function onPosition(pos) {
+      const c = pos.coords;
+      let speedMs = c.speed; // metres/second, or null on many devices
+
+      // Fallback: derive speed from distance / time between fixes.
+      if (speedMs === null || speedMs < 0 || isNaN(speedMs)) {
+        if (prev) {
+          const dt = (pos.timestamp - prev.t) / 1000; // seconds
+          if (dt > 0) {
+            const d = distanceM(prev.lat, prev.lon, c.latitude, c.longitude);
+            speedMs = d / dt;
+          }
+        }
+      }
+      prev = { lat: c.latitude, lon: c.longitude, t: pos.timestamp };
+
+      if (speedMs === null || isNaN(speedMs)) { return; } // nothing usable yet
+
+      // Reject obvious GPS glitches (teleport spikes).
+      if (speedMs > MAX_PLAUSIBLE_MS) return;
+
+      // Exponential moving average so the number doesn't twitch every update.
+      emaMs = (emaMs === null) ? speedMs : EMA_ALPHA * speedMs + (1 - EMA_ALPHA) * emaMs;
+
+      // GPS reports tiny phantom speeds when you're standing still — floor it.
+      let kmh = emaMs * MS_TO_KMH;
+      if (kmh < 1.5) kmh = 0;
+
+      speedEl.textContent = String(Math.round(kmh));
+
+      if (kmh > maxKmh) {
+        maxKmh = kmh;
+        maxEl.textContent = "max " + Math.round(maxKmh);
+        try { sessionStorage.setItem("maxKmh", String(maxKmh)); } catch (e) {}
+      }
+
+      statusEl.textContent = "±" + Math.round(c.accuracy) + " m";
+    }
+
+    function onError(err) {
+      if (err.code === 1) showMessage("NO PERMISSION", "Allow location, then press Enter");
+      else if (err.code === 2) showMessage("NO GPS", "Phone offline? Press Enter to retry");
+      else if (err.code === 3) showMessage("GPS TIMEOUT", "Press Enter to retry");
+      else showMessage("GPS ERROR", "Press Enter to retry");
+      if (watchId !== null) { navigator.geolocation.clearWatch(watchId); watchId = null; }
+    }
+
+    function start() {
+      if (!("geolocation" in navigator)) {
+        showMessage("NO GPS", "Geolocation unavailable here");
+        return;
+      }
+      showReadout();
+      statusEl.textContent = "acquiring GPS…";
+      // watchPosition streams updates as you move. High accuracy = use real GPS.
+      watchId = navigator.geolocation.watchPosition(onPosition, onError, {
+        enableHighAccuracy: true,
+        timeout: 15000,
+        maximumAge: 1000
+      });
+    }
+
+    // Permission must be requested from a user gesture — the Enter press is it.
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Enter") {
+        if (watchId === null) start();
+        e.preventDefault();
+      }
+    });
+  })();
+  </script>
+</body>
+</html>
